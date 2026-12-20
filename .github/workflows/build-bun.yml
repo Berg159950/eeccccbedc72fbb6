@@ -294,36 +294,15 @@ jobs:
           { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK"
           grep -rn "_popcnt64\|_popcnt32\|__popcnt64\|__popcnt\b\|_mm_popcnt_u64\|_mm_popcnt_u32" "$WD" 2>/dev/null && { echo "ERROR: POPCNT intrinsics still present in simdutf!"; exit 1; } || echo "simdutf: POPCNT intrinsics removed OK"
 
-      - name: Compile libuv without POPCNT (Penryn baseline)
+      - name: Force -mno-popcnt on all bun C/C++ compiles
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
-          set -e
-          LIBUV_VER="1.48.0"
-          cd /tmp
-          rm -rf libuv-${LIBUV_VER}
-          wget -q https://dist.libuv.org/dist/v${LIBUV_VER}/libuv-v${LIBUV_VER}.tar.gz
-          tar xzf libuv-v${LIBUV_VER}.tar.gz
-          cd libuv-v${LIBUV_VER}
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_FLAGS="-march=penryn -mno-popcnt -O2" \
-            -DCMAKE_CXX_FLAGS="-march=penryn -mno-popcnt -O2" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build build --config Release -j"$(nproc)"
-          sudo cmake --install build --prefix /usr/local
-          sudo cp /usr/local/lib/libuv.a /usr/lib/x86_64-linux-gnu/libuv.a 2>/dev/null || true
-          sudo cp /usr/local/lib/libuv.so* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
-          sudo ldconfig
-          echo "libuv compiled without POPCNT, installed to system paths"
-
-      - name: Set Penryn compiler flags for all C/C++ compiles
-        if: steps.restore.outputs.found_artifact != 'true'
-        run: |
-          echo "CFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
-          echo "CXXFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
-          echo "CPPFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
+          cd /tmp/bun-src
+          # Add -mno-popcnt to bunOnlyFlags (evaluated after globalFlags, so it wins for bun's own code)
+          perl -0pi -e 's/export const bunOnlyFlags: Flag\[\] = \[/export const bunOnlyFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Force no POPCNT on all bun C/C++ compiles",\n  },/' scripts/build/flags.ts
+          # Add -mno-popcnt to globalFlags for vendored deps (WebKit, etc.)
+          perl -0pi -e 's/export const globalFlags: Flag\[\] = \[/export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Penryn: no POPCNT for vendored deps",\n },/' scripts/build/flags.ts
+          grep -n '"-mno-popcnt"' scripts/build/flags.ts | head -5
 
       - name: Build Bun (with local WebKit)
         if: steps.restore.outputs.found_artifact != 'true'
