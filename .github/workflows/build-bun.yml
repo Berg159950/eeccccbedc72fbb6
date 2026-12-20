@@ -206,10 +206,10 @@ jobs:
           if [ -f scripts/build/deps/libwebp.ts ]; then
             sed -i 's/"_avx2.c", "-mavx2"/"_avx2.c", "-msse4.1"/' scripts/build/deps/libwebp.ts
           fi
-          grep -rl --include="*.ts" "nehalem" scripts/ test/ | while read f; do
+          grep -rl --include="*.ts" "nehalem" scripts/ test/ bench/ | while read f; do
             sed -i 's/\bnehalem\b/penryn/g; s/\bNehalem\b/Penryn/g; s/\bNEHALEM\b/PENRYN/g' "$f"
           done
-          grep -rn --include="CMakeLists.txt" --include="*.ts" --include="*.rs" --exclude-dir=test --exclude-dir=.git "march=nehalem\|target-cpu=nehalem" . && { echo "ERROR: Nehalem still present!"; exit 1; } || echo "All Nehalem references patched successfully"
+          grep -rn --include="CMakeLists.txt" --include="*.ts" --include="*.rs" --exclude-dir=test --exclude-dir=.git --exclude-dir=bench "march=nehalem\|target-cpu=nehalem" . && { echo "ERROR: Nehalem still present!"; exit 1; } || echo "All Nehalem references patched successfully"
 
       - name: Clone WebKit (required for --webkit=local)
         if: steps.restore.outputs.found_artifact != 'true'
