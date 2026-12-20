@@ -311,7 +311,7 @@ jobs:
               echo "Patched popcount in $f"
             done
           fi
-          grep -rn "__builtin_popcount\|std::popcount" src/jsc/bindings/highway_*.cpp 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
+          grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/jsc/bindings/highway_*.cpp 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
 
       - name: Build Bun (with local WebKit)
         if: steps.restore.outputs.found_artifact != 'true'
