@@ -211,6 +211,23 @@ jobs:
           done
           grep -rn --include="CMakeLists.txt" --include="*.ts" --include="*.rs" --exclude-dir=test --exclude-dir=.git --exclude-dir=bench "march=nehalem\|target-cpu=nehalem" . && { echo "ERROR: Nehalem still present!"; exit 1; } || echo "All Nehalem references patched successfully"
 
+      - name: Patch POPCNT in source
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd /tmp/bun-src
+          # Replace explicit POPCNT intrinsics with generic builtin (compiler uses software with -mno-popcnt)
+          grep -rl "__builtin_ia32_popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i 's/__builtin_ia32_popcnt/__builtin_popcountll/g' "$f"
+            echo "Patched __builtin_ia32_popcnt in $f"
+          done
+          # Replace inline assembly POPCNT with ud2
+          grep -rlE 'asm[[:space:]]*\((.*)"popcnt' . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.S" --include="*.s" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i 's/asm[[:space:]]*("popcnt/asm ("ud2/g' "$f"
+            echo "Patched inline asm popcnt in $f"
+          done
+          echo "=== Remaining POPCNT references in source ==="
+          grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" 2>/dev/null | head -30 || true
+
       - name: Clone WebKit (required for --webkit=local)
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
