@@ -225,6 +225,11 @@ jobs:
             sed -i 's/asm[[:space:]]*("popcnt/asm ("ud2/g' "$f"
             echo "Patched inline asm popcnt in $f"
           done
+          # Patch standalone assembly files with popcnt mnemonic
+          grep -rl '\bpopcnt\b' . --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | while read f; do
+            sed -i 's/\bpopcnt\b/ud2/g' "$f"
+            echo "Patched standalone asm popcnt in $f"
+          done
           echo "=== Remaining POPCNT references in source ==="
           grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" 2>/dev/null | head -30 || true
 
