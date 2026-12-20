@@ -72,9 +72,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/bun-cache
-          key: buncache-linux-${{ needs.check-version.outputs.version }}-${{ github.run_id }}
+          key: buncache-linux-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun.yml') }}-${{ github.run_id }}
           restore-keys: |
-            buncache-linux-${{ needs.check-version.outputs.version }}-
+            buncache-linux-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun.yml') }}-
 
       - name: Install system deps
         if: steps.restore.outputs.found_artifact != 'true'
@@ -306,7 +306,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/bun-cache
-          key: buncache-linux-${{ needs.check-version.outputs.version }}-${{ github.run_id }}
+          key: buncache-linux-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun.yml') }}-${{ github.run_id }}
 
       - name: Stage built binary
         if: steps.restore.outputs.found_artifact != 'true'
