@@ -300,11 +300,11 @@ jobs:
           set -e
           LIBUV_VER="1.48.0"
           cd /tmp
-          rm -rf libuv-${LIBUV_VER} libuv-build
+          rm -rf libuv-${LIBUV_VER}
           wget -q https://dist.libuv.org/dist/v${LIBUV_VER}/libuv-v${LIBUV_VER}.tar.gz
           tar xzf libuv-v${LIBUV_VER}.tar.gz
           cd libuv-v${LIBUV_VER}
-          ./configure --disable-shared --disable-silent-rules \
+          ./configure --disable-silent-rules \
             CC="clang" CXX="clang++" \
             CFLAGS="-march=penryn -mno-popcnt -O2" \
             CXXFLAGS="-march=penryn -mno-popcnt -O2" \
@@ -312,6 +312,8 @@ jobs:
           make -j"$(nproc)"
           make install
           cp /usr/local/lib/libuv.a /usr/lib/x86_64-linux-gnu/libuv.a 2>/dev/null || true
+          cp /usr/local/lib/libuv.so* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
+          ldconfig
           echo "libuv compiled without POPCNT, installed to system paths"
 
       - name: Set Penryn compiler flags for all C/C++ compiles
@@ -364,44 +366,6 @@ jobs:
         run: |
           sudo apt-get install -y -qq qemu-user
           qemu-x86_64 -cpu Penryn "$BUN_BIN" --version
-
-      - name: Binary POPCNT patch
-        run: |
-          python3 - << 'PYEOF'
-          import os
-          bin_path = os.environ["BUN_BIN"]
-          with open(bin_path, "rb") as f:
-              data = bytearray(f.read())
-          count = 0
-          i = 0
-          n = len(data)
-          while i < n - 4:
-              if data[i] == 0xF3 and data[i+1] == 0x0F and data[i+2] == 0xB8:
-                  rex_start = i
-                  j = i - 1
-                  while j >= 0 and 0x40 <= data[j] <= 0x4F:
-                      rex_start = j
-                      j -= 1
-                  instr_len = i + 4 - rex_start
-                  modrm = data[i+3]
-                  reg = (modrm >> 3) & 7
-                  rex_w = 1 if (rex_start < i and data[rex_start] & 0x48 == 0x48) else 0
-                  if rex_w:
-                      repl = bytearray([0x48, 0x31, (0xC0 | reg), 0x90, 0x90])[:instr_len]
-                  else:
-                      repl = bytearray([0x31, (0xC0 | reg), 0x90, 0x90])[:instr_len]
-                  if len(repl) < instr_len:
-                      repl += bytearray([0x90] * (instr_len - len(repl)))
-                  for k in range(instr_len):
-                      data[rex_start + k] = repl[k]
-                  count += 1
-                  i = rex_start + instr_len
-              else:
-                  i += 1
-          with open(bin_path, "wb") as f:
-              f.write(data)
-          print(f"Patched {count} POPCNT instructions in {bin_path}")
-          PYEOF
 
       - name: Static ISA verify (no POPCNT/AVX/AVX-512)
         run: |

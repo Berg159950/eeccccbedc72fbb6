@@ -1,0 +1,633 @@
+name: build-bun-penryn-win
+
+on:
+  workflow_dispatch:
+    inputs:
+      bun_tag:
+        description: Bun tag to build (empty = latest stable release)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BUN_TAG: ${{ github.event.inputs.bun_tag }}
+
+jobs:
+  check-version:
+    runs-on: windows-2022
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Resolve Bun tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "$BUN_TAG" ]; then
+            TAG="$BUN_TAG"
+          else
+            TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/oven-sh/bun/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+          fi
+          [ -n "$TAG" ] || { echo "Failed to resolve Bun tag"; exit 1; }
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          VER="${TAG#bun-v}"
+          VER="${VER#v}"
+          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "Using Bun tag: $TAG -> version $VER"
+
+  build:
+    needs: check-version
+    runs-on: windows-2022
+    env:
+      # Pin ALL LLVM tools (clang-cl, llvm-nm, llvm-lib, lld-link, llvm-rc/mt)
+      # to the downloaded 23.1.2 tree. Without this, bun's tool discovery
+      # (scripts/build/tools.ts) picks llvm-nm from the stale preinstalled
+      # LLVM 20 at C:\Program Files\LLVM\bin, which cannot parse objects
+      # produced by clang-cl 23 ("Unknown attribute kind", Producer vs Reader
+      # mismatch) and fails deps/libuv/.undefined-symbols-checked.
+      BUN_TOOLCHAIN_LLVM: C:/llvm
+    outputs:
+      bun_version: ${{ needs.check-version.outputs.version }}
+      bun_sha256: ${{ steps.sha256.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore intermediate bun binary
+        id: restore
+        uses: dawidd6/action-download-artifact@v6
+        continue-on-error: true
+        with:
+          workflow: build-bun-win.yml
+          name: stage-bun-win-x64-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun-win.yml') }}
+          path: ${{ runner.temp }}/stage
+          if_no_artifact_found: warn
+
+      - name: Restore source cache
+        id: src-cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bun-src
+          key: src-bun-win-${{ needs.check-version.outputs.version }}
+
+      - name: Restore download cache
+        id: dl-cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dl-cache
+          key: dl-bun-win
+
+      - name: Restore Bun build cache
+        id: bun-cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bun-cache
+          key: buncache-win-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun-win.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            buncache-win-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun-win.yml') }}-
+
+      - name: Setup MSVC env
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install system deps
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          choco install -y ninja ccache nasm
+          mkdir -p /tmp/llvm-dl "$RUNNER_TEMP/dl-cache"
+          if [ -s "$RUNNER_TEMP/dl-cache/llvm.tar.xz" ]; then
+            echo "LLVM tarball restored from cache"
+            cp "$RUNNER_TEMP/dl-cache/llvm.tar.xz" /tmp/llvm-dl/llvm.tar.xz
+          else
+            for i in 1 2 3; do
+              curl -fsSL --connect-timeout 20 --max-time 900 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.2/clang%2Bllvm-23.1.2-x86_64-pc-windows-msvc.tar.xz" -o /tmp/llvm-dl/llvm.tar.xz && break
+              echo "LLVM download attempt $i failed"
+              rm -f /tmp/llvm-dl/llvm.tar.xz
+              [ $i -lt 3 ] && sleep 30
+            done
+            [ -s /tmp/llvm-dl/llvm.tar.xz ] || { echo "LLVM download failed"; exit 1; }
+            cp /tmp/llvm-dl/llvm.tar.xz "$RUNNER_TEMP/dl-cache/llvm.tar.xz"
+          fi
+          rm -rf /c/llvm
+          mkdir -p /c/llvm
+          tar xf /tmp/llvm-dl/llvm.tar.xz -C /c/llvm --strip-components=1
+          rm -rf /tmp/llvm-dl
+          echo "LLVM tree:"
+          ls /c/llvm | head
+          ls /c/llvm/bin/clang-cl.exe || { echo "ERROR: clang-cl.exe missing, tree:"; find /c/llvm -maxdepth 3 -name "clang-cl*" 2>/dev/null | head; exit 1; }
+          ls /c/llvm/bin/llvm-nm.exe || { echo "ERROR: llvm-nm.exe missing in C:/llvm/bin (bun needs one consistent LLVM tree, see BUN_TOOLCHAIN_LLVM)"; ls /c/llvm/bin | head -30; exit 1; }
+          echo "C:/llvm/bin" >> $GITHUB_PATH
+          # NOTE: do NOT prepend C:/llvm/bin to PATH via GITHUB_ENV. $PATH
+          # inside this bash step is Unix-style (/ucrt64/bin:/usr/bin:...);
+          # exporting it globally replaces the Windows-style PATH for all
+          # later steps and breaks Node-based actions ("Unable to locate
+          # executable file: powershell" in oven-sh/setup-bun). The bun
+          # build itself is pinned via BUN_TOOLCHAIN_LLVM (job env); the
+          # verify steps below use the explicit /c/llvm/bin/llvm-objdump
+          # path instead of relying on PATH order.
+          export PATH="C:/llvm/bin:$PATH"
+          clang-cl --version | head -2
+
+      - name: Install nasm
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          NASM_EXE=""
+          for d in "/c/ProgramData/chocolatey/bin" "/c/Program Files/NASM" "/c/Program Files/nasm" "/c/tools"; do
+            if [ -x "$d/nasm.exe" ]; then NASM_EXE="$d/nasm.exe"; break; fi
+          done
+          if [ -z "$NASM_EXE" ]; then
+            echo "nasm not in known locations, inspecting (bounded)..."
+            ls /c/ProgramData/chocolatey/lib/ 2>/dev/null | grep -i nasm || true
+            ls /c/tools 2>/dev/null | grep -i nasm || true
+            NASM_EXE=$(find /c/ProgramData/chocolatey/lib /c/tools -maxdepth 4 -name "nasm.exe" 2>/dev/null | head -1 || true)
+          fi
+          [ -n "$NASM_EXE" ] || { echo "ERROR: nasm unavailable (choco did not provide it, winget absent on image)"; exit 1; }
+          echo "Using nasm at $NASM_EXE"
+          cp "$NASM_EXE" /c/llvm/bin/nasm.exe
+          export PATH="/c/llvm/bin:$PATH"
+          nasm -v
+
+      - name: Setup ccache
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          CCACHE_EXE=$(command -v ccache 2>/dev/null || true)
+          if [ -n "$CCACHE_EXE" ] && [ "$(stat -c%s "$CCACHE_EXE" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+            echo "real ccache on PATH: $CCACHE_EXE"
+          else
+            CCACHE_EXE=$(find /c/ProgramData/chocolatey/lib/ccache /c/ProgramData/chocolatey/bin /c/tools -maxdepth 4 -name "ccache.exe" -size +1M 2>/dev/null | head -1 || true)
+          fi
+          [ -n "$CCACHE_EXE" ] || { echo "ERROR: real ccache.exe not found"; exit 1; }
+          echo "Using ccache at $CCACHE_EXE"
+          cp "$CCACHE_EXE" /c/llvm/bin/ccache.exe
+          export PATH="/c/llvm/bin:$PATH"
+          ccache --version | head -2
+          export CCACHE_DIR="$RUNNER_TEMP/bun-cache/ccache"
+          ccache -M 3G
+          ccache -s || true
+
+      - name: Setup Bun (for build script)
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Clone Bun
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          SRC="$RUNNER_TEMP/bun-src"
+          clone_fresh() {
+            rm -rf "$SRC"
+            for i in 1 2 3; do
+              git clone --depth 1 https://github.com/oven-sh/bun.git "$SRC" && break
+              [ $i -lt 3 ] && sleep 10
+            done
+            [ -d "$SRC/.git" ] || exit 1
+          }
+          if [ -d "$SRC/.git" ]; then
+            echo "reusing cached bun source"
+            cd "$SRC"
+            if ! git fetch --depth 1 origin ${{ needs.check-version.outputs.tag }}; then
+              echo "fetch failed, recloning"
+              clone_fresh
+              cd "$SRC"
+              for i in 1 2 3; do
+                git fetch --depth 1 origin ${{ needs.check-version.outputs.tag }} && break
+                [ $i -lt 3 ] && sleep 10
+              done
+            fi
+          else
+            clone_fresh
+            cd "$SRC"
+            for i in 1 2 3; do
+              git fetch --depth 1 origin ${{ needs.check-version.outputs.tag }} && break
+              [ $i -lt 3 ] && sleep 10
+            done
+          fi
+          git checkout FETCH_HEAD
+          rm -rf "$SRC/build" "$SRC/dist"
+          echo "BUN_SRC=$SRC" >> $GITHUB_ENV
+
+      - name: Resolve WebKit version from Bun source
+        if: steps.restore.outputs.found_artifact != 'true'
+        id: webkit
+        run: |
+          cd "$BUN_SRC"
+          WEBKIT_VER=""
+          for f in scripts/build/deps/webkit.ts scripts/build/deps/webkit.js vendor/webkit-version.txt .github/workflows/*.yml; do
+            if [ -f "$f" ]; then
+              WEBKIT_VER=$(grep -oE '[0-9a-f]{40}' "$f" | head -1)
+              [ -n "$WEBKIT_VER" ] && break
+            fi
+          done
+          if [ -z "$WEBKIT_VER" ]; then
+            WEBKIT_VER=$(grep -r "oven-sh/WebKit" --include="*.ts" --include="*.js" --include="*.json" . 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -1)
+          fi
+          [ -z "$WEBKIT_VER" ] && WEBKIT_VER="549170099226f816a4b204ea1d8fa102fb79eefa"
+          echo "version=$WEBKIT_VER" >> $GITHUB_OUTPUT
+          echo "Resolved WebKit version: $WEBKIT_VER"
+
+      - name: Apply Penryn patch
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd "$BUN_SRC"
+          sed -i 's/-march=nehalem/-march=penryn/g' scripts/build/flags.ts
+          perl -0pi -e 's/export const globalFlags: Flag\[\] = \[/export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-sse4.2", "-mno-popcnt", "-DSIMDUTF_IMPLEMENTATION_ICELAKE=0", "-DSIMDUTF_IMPLEMENTATION_HASWELL=0"],\n    when: c => c.x64,\n    desc: "Penryn baseline: no SSE4.2\/POPCNT",\n  },/' scripts/build/flags.ts
+          grep -q 'mno-sse4.2' scripts/build/flags.ts || { echo "ERROR: globalFlags patch failed"; exit 1; }
+          { grep -rl "HWY_DISABLED_TARGETS" scripts/ || true; } | while read f; do
+            perl -pi -e 's/HWY_DISABLED_TARGETS=[^"'"'"'\s,\]]+/HWY_DISABLED_TARGETS=3032/g' "$f"
+            perl -pi -e 's/HWY_ALL_SVE-HWY_SVE2_128/3032/g' "$f"
+          done
+          if ! grep -rq "HWY_DISABLED_TARGETS=3032" scripts/; then
+            perl -pi -e 's/"-mno-popcnt"/"-mno-popcnt", "-DHWY_DISABLED_TARGETS=3032"/' scripts/build/flags.ts
+          fi
+          echo "HWY values in use:"
+          grep -rho "HWY_DISABLED_TARGETS=[^\"' ,;]*" scripts/ | sort -u
+          sed -i 's/-Ctarget-cpu=nehalem/-Ctarget-cpu=penryn/g' scripts/build/rust.ts
+          sed -i 's/"nehalem"/"penryn"/g' scripts/build/rust.ts
+          sed -i 's/Nehalem/Penryn/g' scripts/verify-baseline.ts
+          sed -i 's/NEHALEM_ALLOWED/PENRYN_ALLOWED/g' scripts/verify-baseline-static/src/main.rs
+          sed -i 's/nehalem/penryn/g' scripts/verify-baseline-static/src/main.rs
+          find . -name "CMakeLists.txt" -exec sed -i 's/-march=nehalem/-march=penryn/g' {} +
+          find . -name "CMakeLists.txt" -exec sed -i 's/target-cpu=nehalem/target-cpu=penryn/g' {} +
+          # zlib-ng: upstream refactored scripts/build/deps/zlib.ts into a
+          # SimdKernel table (X86_SSE2 ... X86_VPCLMULQDQ_CRC). In Bun 1.5.0+
+          # the file was removed from scripts/build/deps/, so skip when absent.
+          if [ -f scripts/build/deps/zlib.ts ]; then
+            perl -0pi -e 's/kernels = X86;/kernels = X86.filter(k => ["X86_SSE2", "X86_SSSE3", "X86_SSE41"].includes(k.define));/' scripts/build/deps/zlib.ts
+            grep -q 'X86\.filter' scripts/build/deps/zlib.ts || { echo "ERROR: zlib Penryn filter patch failed"; exit 1; }
+            for d in X86_SSE2 X86_SSSE3 X86_SSE41; do
+              grep -q "define: \"$d\"" scripts/build/deps/zlib.ts || { echo "ERROR: zlib kernel $d missing upstream, allowlist stale"; exit 1; }
+            done
+            bun -e "const t = new Bun.Transpiler({loader:'ts'}); const src = await Bun.file('scripts/build/deps/zlib.ts').text(); t.transformSync(src); console.log('zlib.ts parses OK')"
+          else
+            echo "zlib.ts not present in this Bun version, skipping zlib-ng Penryn filter"
+          fi
+          { grep -rl --include="*.ts" "nehalem" scripts/ test/ bench/ || true; } | while read f; do
+            sed -i 's/\bnehalem\b/penryn/g; s/\bNehalem\b/Penryn/g; s/\bNEHALEM\b/PENRYN/g' "$f"
+          done
+          grep -rn --include="CMakeLists.txt" --include="*.ts" --include="*.rs" --exclude-dir=test --exclude-dir=.git --exclude-dir=bench "march=nehalem\|target-cpu=nehalem" . && { echo "ERROR: Nehalem still present!"; exit 1; } || echo "All Nehalem references patched successfully"
+          # jsc link: lld-link 23 reports the weak WTFTimer/Bun shims
+          # (wtf/bun/RunLoopBun.cpp) as duplicate symbols when linking
+          # jsc.exe from ThinLTO bitcode. Upstream removed the strong
+          # fallback in 1.4.3 (1.4.2 had `Bun__thisThreadHasVM(){return
+          # false;}` and linked fine); the jsc shell carries no Rust
+          # strong defs, so every duplicate is a null-equivalent weak
+          # stub and first-wins keeps the intended Generic-loop fallback.
+          # Scoped to WebKit-cmake exe targets only: bun.exe links via
+          # its own ninja rules and is unaffected.
+          perl -0pi -e 's/(args\.CMAKE_MSVC_RUNTIME_LIBRARY = cfg\.debug \? "MultiThreadedDebug" : "MultiThreaded";)/$1\n      args.CMAKE_EXE_LINKER_FLAGS = "\/FORCE:MULTIPLE";/' scripts/build/deps/webkit.ts
+          grep -q 'CMAKE_EXE_LINKER_FLAGS' scripts/build/deps/webkit.ts || { echo "ERROR: webkit link-flags patch failed"; exit 1; }
+          bun -e "const t = new Bun.Transpiler({loader:'ts'}); const src = await Bun.file('scripts/build/deps/webkit.ts').text(); t.transformSync(src); console.log('webkit.ts parses OK')"
+
+      - name: Patch POPCNT in source
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd /tmp/bun-src
+          # Replace explicit POPCNT intrinsics with generic builtin (compiler uses software with -mno-popcnt)
+          grep -rl "__builtin_ia32_popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i 's/__builtin_ia32_popcnt/__builtin_popcountll/g' "$f"
+            echo "Patched __builtin_ia32_popcnt in $f"
+          done
+          # Replace inline assembly POPCNT with ud2
+          grep -rlE 'asm[[:space:]]*\((.*)"popcnt' . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.S" --include="*.s" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i 's/asm[[:space:]]*("popcnt/asm ("ud2/g' "$f"
+            echo "Patched inline asm popcnt in $f"
+          done
+          echo "=== Remaining POPCNT references in source ==="
+          grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" 2>/dev/null | head -30 || true
+
+      - name: Clone WebKit (required for --webkit=local)
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          mkdir -p "$BUN_SRC/vendor"
+          if [ -d "$BUN_SRC/vendor/WebKit/.git" ]; then
+            echo "reusing cached WebKit source"
+          else
+            rm -rf "$BUN_SRC/vendor/WebKit"
+            for i in 1 2 3; do
+              git clone --depth 1 https://github.com/oven-sh/WebKit.git "$BUN_SRC/vendor/WebKit" && break
+              [ $i -lt 3 ] && sleep 10
+            done
+            [ -d "$BUN_SRC/vendor/WebKit/.git" ] || exit 1
+          fi
+          cd "$BUN_SRC/vendor/WebKit"
+          for i in 1 2 3; do
+            git fetch --depth 1 origin ${{ steps.webkit.outputs.version }} && break
+            [ $i -lt 3 ] && sleep 10
+          done
+          # Windows MAX_PATH: WebKit ships LayoutTests paths >260 chars;
+          # runner git defaults core.longpaths=false, so file creation
+          # fails with "Filename too long" and checkout exits 1.
+          git config core.longpaths true
+          # The source cache may hold a tree from a different WebKit pin;
+          # renamed/removed upstream files then linger as untracked leftovers
+          # and block the checkout ("would be removed by checkout"). Retry
+          # with a clean tree only in that case: when the pin is unchanged
+          # the plain checkout succeeds and cached WebKit build outputs
+          # (untracked, under vendor/) are preserved for reuse.
+          if ! git checkout FETCH_HEAD; then
+            echo "checkout blocked by stale cached tree, cleaning untracked files and retrying"
+            git clean -fd
+            git checkout -f FETCH_HEAD
+          fi
+
+      - name: Save source cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bun-src
+          key: src-bun-win-${{ needs.check-version.outputs.version }}
+
+      - name: Patch WebKit ps1 tar calls
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd "$BUN_SRC"
+          { grep -rl "tar\.exe" vendor/WebKit --include="*.ps1" 2>/dev/null || true; } | while read f; do
+            if grep -q "System32.tar.exe" "$f"; then
+              echo "already patched: $f"
+            else
+              sed -i 's/\btar\.exe\b/C:\\Windows\\System32\\tar.exe/g' "$f"
+              echo "patched tar in $f"
+            fi
+          done
+          { grep -rl "march=nehalem" vendor/WebKit --include="*.ps1" 2>/dev/null || true; } | while read f; do
+            sed -i 's/march=nehalem/march=penryn/g' "$f"
+            echo "patched arch in $f"
+          done
+          # Upstream typo: "$ICU_VERSION:" in build-icu.ps1 is an invalid
+          # variable reference (PowerShell reads ICU_VERSION as a drive).
+          # Must be "${ICU_VERSION}:" or the whole script fails to parse.
+          if grep -q '\$ICU_VERSION:' vendor/WebKit/build-icu.ps1 2>/dev/null; then
+            sed -i 's/\$ICU_VERSION:/${ICU_VERSION}:/g' vendor/WebKit/build-icu.ps1
+            echo "patched ICU_VERSION scoping in build-icu.ps1"
+          fi
+          grep -q '\$ICU_VERSION:' vendor/WebKit/build-icu.ps1 2>/dev/null && { echo "ERROR: bare \$ICU_VERSION: left in build-icu.ps1"; exit 1; } || echo "ps1 variable scoping OK"
+
+      - name: Pre-seed ICU tarball (retry)
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd "$BUN_SRC"
+          PS1="vendor/WebKit/build-icu.ps1"
+          if [ ! -f "$PS1" ]; then
+            echo "no build-icu.ps1, skipping pre-seed"
+            exit 0
+          fi
+          URL=$(grep -oE 'https://github.com/unicode-org/icu/releases/download/[^" ]+' "$PS1" | head -1 || true)
+          FILE=$(grep -oE '\$ICU_TARBALL = Join-Path \$OutputDir "[^"]+"' "$PS1" | head -1 | cut -d'"' -f2 || true)
+          # Upstream templates URL/tarball with $ICU_VERSION, whose value
+          # lives in vendor/WebKit/icu/source.json ("version"). A literal
+          # $ in the URL 404s (and must never hard-fail: without a
+          # pre-seed the build downloads ICU itself).
+          ICU_VER=""
+          if [ -f "vendor/WebKit/icu/source.json" ]; then
+            ICU_VER=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' vendor/WebKit/icu/source.json | head -1 | grep -oE '[0-9][0-9.]*' | head -1 || true)
+          fi
+          if [ -n "$ICU_VER" ]; then
+            URL=${URL//\$ICU_VERSION/$ICU_VER}
+            FILE=${FILE//\$ICU_VERSION/$ICU_VER}
+          fi
+          case "$URL$FILE" in
+            *'$'*|'')
+              echo "ICU URL/tarball not parseable (URL=$URL FILE=$FILE), skipping pre-seed"
+              exit 0
+              ;;
+          esac
+          if [ -z "$URL" ] || [ -z "$FILE" ]; then
+            echo "ICU URL/tarball not parseable, skipping pre-seed"
+            exit 0
+          fi
+          OUTDIR="build/release/deps/WebKit/icu"
+          mkdir -p "$OUTDIR" "$RUNNER_TEMP/dl-cache"
+          TARBALL="$OUTDIR/$FILE"
+          DL="$RUNNER_TEMP/dl-cache/$(basename "$URL")"
+          if [ -s "$DL" ]; then
+            echo "ICU tarball restored from cache"
+            cp "$DL" "$TARBALL"
+          fi
+          if [ -s "$TARBALL" ]; then
+            echo "ICU tarball already present"
+          else
+            for i in 1 2 3 4 5; do
+              if curl -fsSL --connect-timeout 20 --max-time 900 "$URL" -o "$TARBALL" && [ -s "$TARBALL" ]; then
+                echo "ICU tarball downloaded"
+                cp "$TARBALL" "$DL"
+                break
+              fi
+              echo "ICU download attempt $i failed"
+              rm -f "$TARBALL"
+              [ $i -lt 5 ] && sleep 30
+            done
+            [ -s "$TARBALL" ] || { echo "ICU download failed: $URL"; exit 1; }
+          fi
+
+      - name: Save download cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dl-cache
+          key: dl-bun-win
+
+      - name: Patch WebKit simdutf
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd "$BUN_SRC"
+          WD="vendor/WebKit/Source/WTF/wtf/simdutf"
+          [ -d "$WD" ] || WD="vendor/WebKit/Source/ThirdParty/simdutf"
+          [ -d "$WD" ] || WD="src/simdutf_sys"
+          echo "simdutf dir: $WD"
+          [ -d "$WD" ] || { echo "ERROR: simdutf dir not found"; exit 1; }
+          FILES=$(grep -rl "SIMDUTF_TARGET_WESTMERE" "$WD" 2>/dev/null || true)
+          [ -n "$FILES" ] || { echo "ERROR: simdutf sources not found in $WD"; exit 1; }
+          for f in $FILES; do
+            perl -pi -e 's/\r\n?/\n/g' "$f"
+            perl -0pi -e 's/(#ifndef SIMDUTF_IMPLEMENTATION_ICELAKE\n)(?:.*\n)*?(#endif)/$1  #define SIMDUTF_IMPLEMENTATION_ICELAKE 0\n$2/' "$f"
+            sed -i 's/#define SIMDUTF_IMPLEMENTATION_HASWELL (SIMDUTF_IS_X86_64)/#define SIMDUTF_IMPLEMENTATION_HASWELL 0/' "$f"
+            sed -i 's/#define SIMDUTF_TARGET_WESTMERE SIMDUTF_TARGET_REGION("sse4.2,popcnt")/#define SIMDUTF_TARGET_WESTMERE SIMDUTF_TARGET_REGION("sse4.1")/' "$f"
+            sed -i 's/\b_popcnt64\b/__builtin_popcountll/g; s/\b__popcnt64\b/__builtin_popcountll/g; s/\b_popcnt32\b/__builtin_popcount/g; s/\b__popcnt\b/__builtin_popcount/g; s/\b_mm_popcnt_u64\b/__builtin_popcountll/g; s/\b_mm_popcnt_u32\b/__builtin_popcount/g' "$f"
+            echo "simdutf patched: $f"
+          done
+          { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK"
+          grep -rn "_popcnt64\|_popcnt32\|__popcnt64\|__popcnt\b\|_mm_popcnt_u64\|_mm_popcnt_u32" "$WD" 2>/dev/null && { echo "ERROR: POPCNT intrinsics still present in simdutf!"; exit 1; } || echo "simdutf: POPCNT intrinsics removed OK"
+
+      - name: Compile libuv without POPCNT (Penryn baseline)
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          set -e
+          LIBUV_VER="1.48.0"
+          cd /tmp
+          rm -rf libuv-${LIBUV_VER}
+          wget -q https://dist.libuv.org/dist/v${LIBUV_VER}/libuv-v${LIBUV_VER}.tar.gz
+          tar xzf libuv-v${LIBUV_VER}.tar.gz
+          cd libuv-v${LIBUV_VER}
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-march=penryn -mno-popcnt -O2" \
+            -DCMAKE_CXX_FLAGS="-march=penryn -mno-popcnt -O2" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DBUILD_SHARED_LIBS=ON
+          cmake --build build --config Release -j"$(nproc)"
+          cmake --install build --prefix /usr/local
+          cp /usr/local/lib/libuv.a /usr/lib/x86_64-linux-gnu/libuv.a 2>/dev/null || true
+          cp /usr/local/lib/libuv.dll.a /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
+          cp /usr/local/bin/libuv.dll /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
+          ldconfig
+          echo "libuv compiled without POPCNT, installed to system paths"
+
+      - name: Set Penryn compiler flags for all C/C++ compiles
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          echo "CFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
+          echo "CXXFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
+          echo "CPPFLAGS=-march=penryn -mno-popcnt" >> $GITHUB_ENV
+
+      - name: Build Bun (with local WebKit)
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd "$BUN_SRC"
+          bun run build:release --webkit=local --cacheDir="$RUNNER_TEMP/bun-cache" 2>&1
+
+      - name: Save Bun build cache
+        if: steps.restore.outputs.found_artifact != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bun-cache
+          key: buncache-win-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun-win.yml') }}-${{ github.run_id }}
+
+      - name: Attribute POPCNT to objects
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          set +e
+          OD="/c/llvm/bin/llvm-objdump.exe"
+          if [ ! -x "$OD" ]; then
+            echo "llvm-objdump not found, skipping attribution"
+            exit 0
+          fi
+          echo "=== objects containing popcnt (top 30) ==="
+          find "$BUN_SRC/build" \( -name "*.obj" -o -name "*.lib" -o -name "*.rlib" \) 2>/dev/null | while IFS= read -r o; do
+            n=$("$OD" -d "$o" 2>/dev/null | grep -cE '\bpopcnt\b' || true)
+            [ "$n" != "0" ] && echo "$n $o"
+          done | sort -rn | head -30 || true
+          echo "=== attribution done ==="
+          exit 0
+
+      - name: Stage built binary
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          echo "BUN_SRC=$BUN_SRC"
+          BUN_BIN=$(find "$BUN_SRC/build" -maxdepth 4 -type f -name "bun.exe" 2>/dev/null | head -1 || true)
+          if [ -z "$BUN_BIN" ]; then
+            echo "bun.exe not found, build tree:"
+            find "$BUN_SRC" -maxdepth 2 -type d 2>/dev/null | head -30
+            find "$BUN_SRC" -maxdepth 5 -name "bun*.exe" 2>/dev/null | head -10
+            exit 1
+          fi
+          echo "BUN_BIN=$BUN_BIN" >> $GITHUB_ENV
+          mkdir -p "$RUNNER_TEMP/stage"
+          cp "$BUN_BIN" "$RUNNER_TEMP/stage/bun.bin.exe"
+
+      - name: Upload intermediate binary
+        if: steps.restore.outputs.found_artifact != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-bun-win-x64-${{ needs.check-version.outputs.version }}-${{ hashFiles('.github/workflows/build-bun-win.yml') }}
+          path: ${{ runner.temp }}/stage/bun.bin.exe
+
+      - name: Use restored binary
+        if: steps.restore.outputs.found_artifact == 'true'
+        run: |
+          [ -f "$RUNNER_TEMP/stage/bun.bin.exe" ] || { echo "restored bun.bin.exe missing"; ls -la "$RUNNER_TEMP/stage"; exit 1; }
+          echo "BUN_BIN=$RUNNER_TEMP/stage/bun.bin.exe" >> $GITHUB_ENV
+
+      - name: Native verify
+        run: |
+          "$BUN_BIN" --version
+
+      - name: Static ISA verify (no POPCNT/AVX-512)
+        run: |
+          # Prefer the downloaded LLVM 23 objdump explicitly: plain `which`
+          # would find the stale preinstalled LLVM 20 first via PATH, and it
+          # may not parse objects from clang-cl 23.
+          DISASM=""
+          if [ -x "/c/llvm/bin/llvm-objdump.exe" ]; then
+            DISASM="/c/llvm/bin/llvm-objdump.exe"
+          else
+            DISASM=$(which objdump llvm-objdump 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$DISASM" ]; then
+            echo "WARNING: no objdump available, skipping static ISA verify"
+            exit 0
+          fi
+          "$DISASM" -d "$BUN_BIN" > "$RUNNER_TEMP/disasm.txt" 2>/dev/null || { echo "ERROR: disassembler failed on $BUN_BIN"; exit 1; }
+          echo "=== Instruction counts ==="
+          for pat in "popcnt" "vpopcntq\|vpopcntd" "vaes" "vzeroupper" "vpbroadcast"; do
+            echo "$pat: $(grep -c "\b$pat" "$RUNNER_TEMP/disasm.txt" || true)"
+          done
+          echo "=== popcnt by symbol (top 30) ==="
+          grep -nE '\bpopcnt\b' "$RUNNER_TEMP/disasm.txt" | head -5 || true
+          awk '/^0*[0-9a-f]+ </{sym=$0} /\bpopcnt\b/{count[sym]++} END{for (s in count) print count[s], s}' "$RUNNER_TEMP/disasm.txt" | sort -rn | head -30 || true
+          if grep -qE '\bpopcnt\b' "$RUNNER_TEMP/disasm.txt"; then
+            echo "ERROR: POPCNT instructions still present in binary!"
+            grep -nE '\bpopcnt\b' "$RUNNER_TEMP/disasm.txt" | head -20
+            exit 1
+          fi
+          echo "OK: zero POPCNT instructions"
+          if grep -qE '\bvpopcntq\b|\bvpopcntd\b' "$RUNNER_TEMP/disasm.txt"; then
+            echo "ERROR: AVX-512 VPOPCNT instructions still present in binary!"
+            exit 1
+          fi
+          echo "OK: zero AVX-512 VPOPCNT instructions"
+
+      - name: Bundle exe
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle/lib"
+          cp "$BUN_BIN" "$RUNNER_TEMP/bundle/bun.bin.exe"
+          find "$(dirname "$BUN_BIN")" -maxdepth 1 -name "*.dll" -exec cp -n {} "$RUNNER_TEMP/bundle/lib/" \; 2>/dev/null || true
+          printf '@echo off\r\n"%%~dp0bun.bin.exe" %%*\r\n' > "$RUNNER_TEMP/bundle/bun.cmd"
+          printf '#!/bin/bash\nDIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"\nexec "$DIR/bun.bin.exe" "$@"\n' > "$RUNNER_TEMP/bundle/bun"
+          chmod +x "$RUNNER_TEMP/bundle/bun"
+
+      - name: Smoke test
+        run: |
+          "$RUNNER_TEMP/bundle/bun.bin.exe" --version
+
+      - name: Package artifact
+        run: |
+          rm -f "$RUNNER_TEMP/bun-penryn-win-x64.zip"
+          7z a -tzip "$RUNNER_TEMP/bun-penryn-win-x64.zip" "$RUNNER_TEMP/bundle/*"
+
+      - name: Compute SHA256
+        id: sha256
+        run: |
+          SHA=$(sha256sum "$RUNNER_TEMP/bun-penryn-win-x64.zip" | cut -d' ' -f1)
+          echo "sha256=$SHA" >> $GITHUB_OUTPUT
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bun-penryn-win-x64-${{ needs.check-version.outputs.version }}-${{ github.run_id }}
+          name: Bun Penryn Win x64 ${{ needs.check-version.outputs.version }}
+          body: |
+            Bun ${{ needs.check-version.outputs.version }} built for Penryn (SSE 4.1), Windows x64
+            SHA256: ${{ steps.sha256.outputs.sha256 }}
+          files: ${{ runner.temp }}/bun-penryn-win-x64.zip
+          draft: false
+          prerelease: false
+
+      - name: Upload artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bun-penryn-win-x64
+          path: ${{ runner.temp }}/bun-penryn-win-x64.zip
