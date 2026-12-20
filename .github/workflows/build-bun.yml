@@ -299,9 +299,9 @@ jobs:
         run: |
           cd /tmp/bun-src
           # Add -mno-popcnt to bunOnlyFlags (evaluated after globalFlags, so it wins for bun's own code)
-          perl -0pi -e 's/export const bunOnlyFlags: Flag\[\] = \[/export const bunOnlyFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Force no POPCNT on all bun C/C++ compiles",\n  },/' scripts/build/flags.ts
+          perl -0pi -e 's#export const bunOnlyFlags: Flag\[\] = \[#export const bunOnlyFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Force no POPCNT on all bun C/C++ compiles",\n  },#' scripts/build/flags.ts
           # Add -mno-popcnt to globalFlags for vendored deps (WebKit, etc.)
-          perl -0pi -e 's/export const globalFlags: Flag\[\] = \[/export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Penryn: no POPCNT for vendored deps",\n },/' scripts/build/flags.ts
+          perl -0pi -e 's#export const globalFlags: Flag\[\] = \[#export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-popcnt"],\n    when: c => c.x64,\n    desc: "Penryn: no POPCNT for vendored deps",\n },#' scripts/build/flags.ts
           grep -n '"-mno-popcnt"' scripts/build/flags.ts | head -5
 
       - name: Build Bun (with local WebKit)
