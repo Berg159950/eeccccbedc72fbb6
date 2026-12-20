@@ -304,13 +304,15 @@ jobs:
           wget -q https://dist.libuv.org/dist/v${LIBUV_VER}/libuv-v${LIBUV_VER}.tar.gz
           tar xzf libuv-v${LIBUV_VER}.tar.gz
           cd libuv-v${LIBUV_VER}
-          ./configure --disable-silent-rules \
-            CC="clang" CXX="clang++" \
-            CFLAGS="-march=penryn -mno-popcnt -O2" \
-            CXXFLAGS="-march=penryn -mno-popcnt -O2" \
-            --prefix=/usr/local
-          make -j"$(nproc)"
-          make install
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-march=penryn -mno-popcnt -O2" \
+            -DCMAKE_CXX_FLAGS="-march=penryn -mno-popcnt -O2" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build build --config Release -j"$(nproc)"
+          cmake --install build --prefix /usr/local
           cp /usr/local/lib/libuv.a /usr/lib/x86_64-linux-gnu/libuv.a 2>/dev/null || true
           cp /usr/local/lib/libuv.so* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
           ldconfig
