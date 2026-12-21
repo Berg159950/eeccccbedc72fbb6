@@ -491,6 +491,7 @@ jobs:
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
           cd "$BUN_SRC"
+          export RUSTFLAGS="-C target-feature=-popcnt"
           bun run build:release --webkit=local --cacheDir="$RUNNER_TEMP/bun-cache" 2>&1
 
       - name: Save Bun build cache
