@@ -317,7 +317,16 @@ jobs:
             perl -0pi -e 's/dropped = out\(reg\) dropped,/dropped = out(reg) dropped,\n                        temp = out(reg) _,/' src/highway/unzstd/literals.rs
             echo "Patched popcnt in Rust asm (literals.rs)"
           fi
+          # Patch Rust count_ones() calls
+          COUNT_ONES_FILES=$(grep -rl "\.count_ones()" src/ --include="*.rs" 2>/dev/null || true)
+          if [ -n "$COUNT_ONES_FILES" ]; then
+            for f in $COUNT_ONES_FILES; do
+              sed -E -i 's/([a-zA-Z_][a-zA-Z0-9_\[\]]*)\.count_ones()/sw_popcount_u32(\1 as u32)/g' "$f"
+              echo "Patched count_ones() in $f"
+            done
+          fi
           grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/ 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
+          grep -n "popcnt \{dropped:e\}, \{dropped:e\}" src/highway/unzstd/literals.rs 2>/dev/null && { echo "ERROR: popcnt in Rust asm still present!"; exit 1; } || echo "Rust asm popcnt replaced with software"
           grep -n "popcnt \{dropped:e\}, \{dropped:e\}" src/highway/unzstd/literals.rs 2>/dev/null && { echo "ERROR: popcnt in Rust asm still present!"; exit 1; } || echo "Rust asm popcnt replaced with software"
 
       - name: Build Bun (with local WebKit)
