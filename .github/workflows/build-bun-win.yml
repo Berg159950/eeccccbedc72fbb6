@@ -466,7 +466,7 @@ jobs:
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
           cd "$BUN_SRC"
-          POPCOUNT_FILES=$(grep -rl "__builtin_popcount\|std::popcount" src/jsc/bindings/highway_*.cpp 2>/dev/null || true)
+          POPCOUNT_FILES=$(grep -rl "__builtin_popcount\|std::popcount" src/ 2>/dev/null || true)
           if [ -n "$POPCOUNT_FILES" ]; then
             printf '%s\n' '#ifndef POPCNT_SW_H' '#define POPCNT_SW_H' 'static inline constexpr int sw_popcount_u32(uint32_t x) {' '    x = x - ((x >> 1) & 0x55555555u);' '    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);' '    return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;' '}' 'static inline constexpr int sw_popcount_u64(uint64_t x) {' '    x = x - ((x >> 1) & 0x5555555555555555ULL);' '    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);' '    return (((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56;' '}' '#endif // POPCNT_SW_H' > /tmp/popcount_sw.h
             for f in $POPCOUNT_FILES; do
@@ -479,7 +479,7 @@ jobs:
               echo "Patched popcount in $f"
             done
           fi
-          grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/jsc/bindings/highway_*.cpp 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
+          grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/ 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
 
       - name: Build Bun (with local WebKit)
         if: steps.restore.outputs.found_artifact != 'true'
