@@ -491,7 +491,8 @@ jobs:
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
           cd "$BUN_SRC"
-          export RUSTFLAGS="-C target-feature=-popcnt"
+          perl -0pi -e 's/if \(cfg\.abi === "android" \&\& cfg\.arm64\) rustflags\.push\("-Zllvm-target-feature=\+fix-cortex-a53-835769"\);/if (cfg.abi === "android" \&\& cfg.arm64) rustflags.push("-Zllvm-target-feature=+fix-cortex-a53-835769");\n  rustflags.push("-Ctarget-feature=-popcnt");/' scripts/build/rust.ts
+          grep -n "target-feature=-popcnt" scripts/build/rust.ts
           bun run build:release --webkit=local --cacheDir="$RUNNER_TEMP/bun-cache" 2>&1
 
       - name: Save Bun build cache
