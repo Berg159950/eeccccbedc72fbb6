@@ -173,7 +173,7 @@ jobs:
         run: |
           cd /tmp/bun-src
           sed -i 's/-march=nehalem/-march=penryn/g' scripts/build/flags.ts
-          perl -0pi -e 's/export const globalFlags: Flag\[\] = \[/export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-sse4.2", "-mno-popcnt", "-DSIMDUTF_IMPLEMENTATION_ICELAKE=0", "-DSIMDUTF_IMPLEMENTATION_HASWELL=0"],\n    when: c => c.x64,\n    desc: "Penryn baseline: no SSE4.2\/POPCNT",\n  },/' scripts/build/flags.ts
+          perl -0pi -e 's/export const globalFlags: Flag\[\] = \[/export const globalFlags: Flag[] = [\n  {\n    flag: ["-mno-sse4.2", "-mno-popcnt", "-DSIMDUTF_IMPLEMENTATION_ICELAKE=0", "-DSIMDUTF_IMPLEMENTATION_HASWELL=0", "-DHWY_DISABLED_TARGETS=3032"],\n    when: c => c.x64,\n    desc: "Penryn baseline: no SSE4.2\/POPCNT, no AVX2\/AVX-512",\n  },/' scripts/build/flags.ts
           grep -q 'mno-sse4.2' scripts/build/flags.ts || { echo "ERROR: globalFlags patch failed"; exit 1; }
           grep -rl "HWY_DISABLED_TARGETS" scripts/ | while read f; do
             perl -pi -e 's/HWY_DISABLED_TARGETS=[^"'"'"'\s,\]]+/HWY_DISABLED_TARGETS=3032/g' "$f"
@@ -211,28 +211,6 @@ jobs:
             sed -i 's/\bnehalem\b/penryn/g; s/\bNehalem\b/Penryn/g; s/\bNEHALEM\b/PENRYN/g' "$f"
           done
           grep -rn --include="CMakeLists.txt" --include="*.ts" --include="*.rs" --exclude-dir=test --exclude-dir=.git --exclude-dir=bench "march=nehalem\|target-cpu=nehalem" . && { echo "ERROR: Nehalem still present!"; exit 1; } || echo "All Nehalem references patched successfully"
-
-      - name: Patch POPCNT in source
-        if: steps.restore.outputs.found_artifact != 'true'
-        run: |
-          cd /tmp/bun-src
-          # Replace explicit POPCNT intrinsics with generic builtin (compiler uses software with -mno-popcnt)
-          grep -rl "__builtin_ia32_popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
-            sed -i 's/__builtin_ia32_popcnt/__builtin_popcountll/g' "$f"
-            echo "Patched __builtin_ia32_popcnt in $f"
-          done
-          # Replace inline assembly POPCNT with ud2
-          grep -rlE 'asm[[:space:]]*\((.*)"popcnt' . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.S" --include="*.s" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
-            sed -i 's/asm[[:space:]]*("popcnt/asm ("ud2/g' "$f"
-            echo "Patched inline asm popcnt in $f"
-          done
-          # Patch standalone assembly files with popcnt mnemonic
-          grep -rl '\bpopcnt\b' . --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | while read f; do
-            sed -i 's/\bpopcnt\b/ud2/g' "$f"
-            echo "Patched standalone asm popcnt in $f"
-          done
-          echo "=== Remaining POPCNT references in source ==="
-          grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" 2>/dev/null | head -30 || true
 
       - name: Clone WebKit (required for --webkit=local)
         if: steps.restore.outputs.found_artifact != 'true'
@@ -272,6 +250,34 @@ jobs:
         with:
           path: /tmp/bun-src
           key: src-bun-linux-${{ needs.check-version.outputs.version }}
+
+      - name: Patch POPCNT in source
+        if: steps.restore.outputs.found_artifact != 'true'
+        run: |
+          cd /tmp/bun-src
+          # Replace explicit POPCNT intrinsics with generic builtin (compiler uses software with -mno-popcnt)
+          grep -rl "__builtin_ia32_popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i 's/__builtin_ia32_popcnt/__builtin_popcountll/g' "$f"
+            echo "Patched __builtin_ia32_popcnt in $f"
+          done
+          # Replace inline assembly POPCNT with ud2 (covers popcnt/popcntq/popcntl/popcntw)
+          grep -rlE 'asm[[:space:]]*\((.*)"popcnt' . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.S" --include="*.s" --include="*.zig" --include="*.rs" 2>/dev/null | while read f; do
+            sed -i -E 's/asm([[:space:]]*\([[:space:]]*")popcnt[qlwbd]?/asm\1ud2/g' "$f"
+            echo "Patched inline asm popcnt in $f"
+          done
+          # Patch standalone assembly files with popcnt mnemonic (including vpopcntq/d)
+          grep -rlE '\b(v?popcnt[qlwbd]?)\b' . --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | while read f; do
+            sed -i -E 's/\bv?popcnt[qlwbd]?\b/ud2/g' "$f"
+            echo "Patched standalone asm popcnt in $f"
+          done
+          # LowLevelInterpreterAOT.asm: countBits uses popcntq on X86_64; use software fallback
+          aot_asm="vendor/WebKit/Source/JavaScriptCore/llint/LowLevelInterpreterAOT.asm"
+          if [ -f "$aot_asm" ] && grep -q "popcntq value, value" "$aot_asm"; then
+            sed -i 's/popcntq value, value/move value, scratch\n        urshiftq 1, scratch\n        move 0x5555555555555555, mask\n        andq mask, scratch\n        subq scratch, value\n        move value, scratch\n        urshiftq 2, scratch\n        move 0x3333333333333333, mask\n        andq mask, scratch\n        andq mask, value\n        addq scratch, value\n        move value, scratch\n        urshiftq 4, scratch\n        addq scratch, value\n        move 0x0f0f0f0f0f0f0f0f, mask\n        andq mask, value\n        move 0x0101010101010101, mask\n        mulq mask, value\n        urshiftq 56, value/' "$aot_asm"
+            echo "Patched AOT countBits in $aot_asm"
+          fi
+          echo "=== Remaining POPCNT references in source ==="
+          grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | head -30 || true
 
       - name: Patch WebKit simdutf
         if: steps.restore.outputs.found_artifact != 'true'
@@ -317,24 +323,14 @@ jobs:
             perl -0pi -e 's/dropped = out\(reg\) dropped,/dropped = out(reg) dropped,\n                        temp = out(reg) _,/' src/highway/unzstd/literals.rs
             echo "Patched popcnt in Rust asm (literals.rs)"
           fi
-          # Patch Rust count_ones() calls
-          COUNT_ONES_FILES=$(grep -rl "\.count_ones()" src/ --include="*.rs" 2>/dev/null || true)
-          if [ -n "$COUNT_ONES_FILES" ]; then
-            for f in $COUNT_ONES_FILES; do
-              sed -E -i 's/([a-zA-Z_][a-zA-Z0-9_\[\]]*)\.count_ones()/sw_popcount_u32(\1 as u32)/g' "$f"
-              echo "Patched count_ones() in $f"
-            done
-          fi
           grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/ 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
-          grep -n "popcnt \{dropped:e\}, \{dropped:e\}" src/highway/unzstd/literals.rs 2>/dev/null && { echo "ERROR: popcnt in Rust asm still present!"; exit 1; } || echo "Rust asm popcnt replaced with software"
           grep -n "popcnt \{dropped:e\}, \{dropped:e\}" src/highway/unzstd/literals.rs 2>/dev/null && { echo "ERROR: popcnt in Rust asm still present!"; exit 1; } || echo "Rust asm popcnt replaced with software"
 
       - name: Build Bun (with local WebKit)
         if: steps.restore.outputs.found_artifact != 'true'
         run: |
           cd /tmp/bun-src
-          perl -0pi -e 's/if \(cfg\.abi === "android" \&\& cfg\.arm64\) rustflags\.push\("-Zllvm-target-feature=\+fix-cortex-a53-835769"\);/if (cfg.abi === "android" \&\& cfg.arm64) rustflags.push("-Zllvm-target-feature=+fix-cortex-a53-835769");\n  rustflags.push("-Ctarget-feature=-popcnt");/' scripts/build/rust.ts
-          grep -n "target-feature=-popcnt" scripts/build/rust.ts
+          export RUSTFLAGS="-C target-feature=-popcnt"
           bun run build:release --webkit=local --cacheDir=/tmp/bun-cache 2>&1
 
       - name: Save Bun build cache
