@@ -301,12 +301,13 @@ jobs:
           cd /tmp/bun-src
           POPCOUNT_FILES=$(grep -rl "__builtin_popcount\|std::popcount" src/jsc/bindings/highway_*.cpp 2>/dev/null || true)
           if [ -n "$POPCOUNT_FILES" ]; then
-            printf '%s\n' 'static inline int sw_popcount_u32(uint32_t x) {' '    x = x - ((x >> 1) & 0x55555555u);' '    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);' '    return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;' '}' 'static inline int sw_popcount_u64(uint64_t x) {' '    x = x - ((x >> 1) & 0x5555555555555555ULL);' '    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);' '    return (((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56;' '}' > /tmp/popcount_sw.h
+            printf '%s\n' '#ifndef POPCNT_SW_H' '#define POPCNT_SW_H' 'static inline constexpr int sw_popcount_u32(uint32_t x) {' '    x = x - ((x >> 1) & 0x55555555u);' '    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);' '    return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;' '}' 'static inline constexpr int sw_popcount_u64(uint64_t x) {' '    x = x - ((x >> 1) & 0x5555555555555555ULL);' '    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);' '    return (((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56;' '}' '#endif // POPCNT_SW_H' > /tmp/popcount_sw.h
             for f in $POPCOUNT_FILES; do
               sed -i 's/__builtin_popcount(/sw_popcount_u32(/g' "$f"
               sed -i 's/__builtin_popcountll(/sw_popcount_u64(/g' "$f"
               sed -i 's/std::popcount(/sw_popcount_u32(/g' "$f"
-              perl -0pi -e 's/(\n#include[^\n]*\n)(\s*\n)/$1#include "popcount_sw.h"\n$2/' "$f"
+              # Insert include after last #include line only
+              perl -0pi -e 's/((?:\n#include[^\n]*)+\n)(\s*\n)/$1#include "popcount_sw.h"\n$2/' "$f"
               cp /tmp/popcount_sw.h "$(dirname "$f")/popcount_sw.h"
               echo "Patched popcount in $f"
             done
