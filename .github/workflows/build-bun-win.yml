@@ -473,13 +473,19 @@ jobs:
               sed -i 's/__builtin_popcount(/sw_popcount_u32(/g' "$f"
               sed -i 's/__builtin_popcountll(/sw_popcount_u64(/g' "$f"
               sed -i 's/std::popcount(/sw_popcount_u32(/g' "$f"
-              # Insert include after last #include line only
               perl -0pi -e 's/((?:\n#include[^\n]*)+\n)(\s*\n)/$1#include "popcount_sw.h"\n$2/' "$f"
               cp /tmp/popcount_sw.h "$(dirname "$f")/popcount_sw.h"
               echo "Patched popcount in $f"
             done
           fi
+          # Patch Rust inline asm popcnt in literals.rs
+          if [ -f src/highway/unzstd/literals.rs ]; then
+            perl -0pi -e 's/"popcnt \{dropped:e\}, \{dropped:e\}",/"mov {temp:e}, {dropped:e}",\n                        "shr {temp:e}, 1",\n                        "and {temp:e}, 0x5555",\n                        "sub {dropped:e}, {temp:e}",\n                        "mov {temp:e}, {dropped:e}",\n                        "shr {temp:e}, 2",\n                        "and {temp:e}, 0x3333",\n                        "and {dropped:e}, 0x3333",\n                        "add {dropped:e}, {temp:e}",\n                        "mov {temp:e}, {dropped:e}",\n                        "shr {temp:e}, 4",\n                        "add {temp:e}, {dropped:e}",\n                        "and {dropped:e}, 0x0F",/' src/highway/unzstd/literals.rs
+            perl -0pi -e 's/dropped = out\(reg\) dropped,/dropped = out(reg) dropped,\n                        temp = out(reg) _,/' src/highway/unzstd/literals.rs
+            echo "Patched popcnt in Rust asm (literals.rs)"
+          fi
           grep -rnE "__builtin_popcount\(|__builtin_popcountll\(|std::popcount\(" src/ 2>/dev/null && { echo "ERROR: popcount intrinsics still present!"; exit 1; } || echo "All popcount intrinsics replaced with software"
+          grep -n "popcnt \{dropped:e\}, \{dropped:e\}" src/highway/unzstd/literals.rs 2>/dev/null && { echo "ERROR: popcnt in Rust asm still present!"; exit 1; } || echo "Rust asm popcnt replaced with software"
 
       - name: Build Bun (with local WebKit)
         if: steps.restore.outputs.found_artifact != 'true'
