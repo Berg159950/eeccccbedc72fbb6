@@ -265,17 +265,18 @@ jobs:
             sed -i -E 's/asm([[:space:]]*\([[:space:]]*")popcnt[qlwbd]?/asm\1ud2/g' "$f"
             echo "Patched inline asm popcnt in $f"
           done
-          # Patch standalone assembly files with popcnt mnemonic (including vpopcntq/d)
-          grep -rlE '\b(v?popcnt[qlwbd]?)\b' . --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | while read f; do
-            sed -i -E 's/\bv?popcnt[qlwbd]?\b/ud2/g' "$f"
-            echo "Patched standalone asm popcnt in $f"
-          done
           # LowLevelInterpreterAOT.asm: countBits uses popcntq on X86_64; use software fallback
+          # Must run before generic asm patch (offlineasm syntax breaks on "ud2 value, value").
           aot_asm="vendor/WebKit/Source/JavaScriptCore/llint/LowLevelInterpreterAOT.asm"
           if [ -f "$aot_asm" ] && grep -q "popcntq value, value" "$aot_asm"; then
             sed -i 's/popcntq value, value/move value, scratch\n        urshiftq 1, scratch\n        move 0x5555555555555555, mask\n        andq mask, scratch\n        subq scratch, value\n        move value, scratch\n        urshiftq 2, scratch\n        move 0x3333333333333333, mask\n        andq mask, scratch\n        andq mask, value\n        addq scratch, value\n        move value, scratch\n        urshiftq 4, scratch\n        addq scratch, value\n        move 0x0f0f0f0f0f0f0f0f, mask\n        andq mask, value\n        move 0x0101010101010101, mask\n        mulq mask, value\n        urshiftq 56, value/' "$aot_asm"
             echo "Patched AOT countBits in $aot_asm"
           fi
+          # Patch standalone assembly files with popcnt mnemonic (including vpopcntq/d)
+          grep -rlE '\b(v?popcnt[qlwbd]?)\b' . --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | while read f; do
+            sed -i -E 's/\bv?popcnt[qlwbd]?\b/ud2/g' "$f"
+            echo "Patched standalone asm popcnt in $f"
+          done
           echo "=== Remaining POPCNT references in source ==="
           grep -rn "popcnt" . --include="*.c" --include="*.cc" --include="*.cpp" --include="*.h" --include="*.zig" --include="*.rs" --include="*.S" --include="*.s" --include="*.asm" 2>/dev/null | head -30 || true
 
