@@ -317,7 +317,10 @@ jobs:
             echo "  active icelake guards: $(grep -cE '^[[:space:]]*#if SIMDUTF_IMPLEMENTATION_ICELAKE$' "$f" || true)"
             echo "  active haswell guards: $(grep -cE '^[[:space:]]*#if SIMDUTF_IMPLEMENTATION_HASWELL$' "$f" || true)"
           done
-          { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK\"
+          # Nuclear diagnostic: if any _mm512_ is actually compiled, build will fail (proves active code)
+          for f in $FILES; do sed -i 's/_mm512_/_mm512_PENRYN_DISABLED_/g' "$f"; done
+          echo "simdutf: nuked _mm512_ identifiers in impl files"
+          { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK"
           grep -rn "_popcnt64\|_popcnt32\|__popcnt64\|__popcnt\b\|_mm_popcnt_u64\|_mm_popcnt_u32" "$WD" 2>/dev/null && { echo "ERROR: POPCNT intrinsics still present in simdutf!"; exit 1; } || echo "simdutf: POPCNT intrinsics removed OK"
 
       - name: Patch __builtin_popcount/std::popcount to software (no POPCNT)
