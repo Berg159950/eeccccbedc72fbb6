@@ -308,6 +308,12 @@ jobs:
             sed -i 's|#include "simdutf/simdutf_impl.cpp.h"|#ifndef SIMDUTF_IMPLEMENTATION_ICELAKE\n#define SIMDUTF_IMPLEMENTATION_ICELAKE 0\n#endif\n#ifndef SIMDUTF_IMPLEMENTATION_HASWELL\n#define SIMDUTF_IMPLEMENTATION_HASWELL 0\n#endif\n/* penryn: icelake/haswell disabled */\n#include "simdutf/simdutf_impl.cpp.h"|' "$simdutf_cpp"
             echo "simdutf: forced ICELAKE/HASWELL off in SIMDUTF.cpp"
           fi
+          # Defensive: disable icelake/haswell in ALL simdutf_impl.cpp.h copies in the tree
+          find . -name 'simdutf_impl.cpp.h' 2>/dev/null | while read -r sf; do
+            sed -i 's/^\([[:space:]]*\)#if SIMDUTF_IMPLEMENTATION_ICELAKE$/\1#if 0 \/* penryn: icelake disabled *\//' "$sf"
+            sed -i 's/^\([[:space:]]*\)#if SIMDUTF_IMPLEMENTATION_HASWELL$/\1#if 0 \/* penryn: haswell disabled *\//' "$sf"
+            sed -i 's/_mm512_/_mm512_PENRYN_DISABLED_/g' "$sf"
+          done
           echo "=== DEBUG simdutf ==="
           for f in $FILES; do
             echo "file: $f"
