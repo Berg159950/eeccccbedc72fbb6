@@ -295,9 +295,9 @@ jobs:
             perl -pi -e 's/\r\n?/\n/g' "$f"
             perl -0pi -e 's/(#ifndef SIMDUTF_IMPLEMENTATION_ICELAKE\n)(?:.*\n)*?(#endif)/$1  #define SIMDUTF_IMPLEMENTATION_ICELAKE 0\n$2/' "$f"
             sed -i 's/#define SIMDUTF_IMPLEMENTATION_HASWELL (SIMDUTF_IS_X86_64)/#define SIMDUTF_IMPLEMENTATION_HASWELL 0/' "$f"
-          # Hard-disable: force all icelake/haswell guarded blocks off regardless of macro state
-          sed -i 's/^#if SIMDUTF_IMPLEMENTATION_ICELAKE$/#if 0 \/* penryn: icelake disabled *\//' "$f"
-          sed -i 's/^#if SIMDUTF_IMPLEMENTATION_HASWELL$/#if 0 \/* penryn: haswell disabled *\//' "$f"
+            # Hard-disable: force all icelake/haswell guarded blocks off regardless of macro state
+            sed -i 's/^#if SIMDUTF_IMPLEMENTATION_ICELAKE$/#if 0 \/* penryn: icelake disabled *\//' "$f"
+            sed -i 's/^#if SIMDUTF_IMPLEMENTATION_HASWELL$/#if 0 \/* penryn: haswell disabled *\//' "$f"
             sed -i 's/#define SIMDUTF_TARGET_WESTMERE SIMDUTF_TARGET_REGION("sse4.2,popcnt")/#define SIMDUTF_TARGET_WESTMERE SIMDUTF_TARGET_REGION("sse4.1")/' "$f"
             sed -i 's/\b_popcnt64\b/__builtin_popcountll/g; s/\b__popcnt64\b/__builtin_popcountll/g; s/\b_popcnt32\b/__builtin_popcount/g; s/\b__popcnt\b/__builtin_popcount/g; s/\b_mm_popcnt_u64\b/__builtin_popcountll/g; s/\b_mm_popcnt_u32\b/__builtin_popcount/g' "$f"
             echo "simdutf patched: $f"
@@ -308,7 +308,7 @@ jobs:
             sed -i 's|#include "simdutf/simdutf_impl.cpp.h"|#ifndef SIMDUTF_IMPLEMENTATION_ICELAKE\n#define SIMDUTF_IMPLEMENTATION_ICELAKE 0\n#endif\n#ifndef SIMDUTF_IMPLEMENTATION_HASWELL\n#define SIMDUTF_IMPLEMENTATION_HASWELL 0\n#endif\n/* penryn: icelake/haswell disabled */\n#include "simdutf/simdutf_impl.cpp.h"|' "$simdutf_cpp"
             echo "simdutf: forced ICELAKE/HASWELL off in SIMDUTF.cpp"
           fi
-          { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK\"
+          { grep -rhn "define SIMDUTF_IMPLEMENTATION_\(HASWELL\|ICELAKE\)" "$WD" 2>/dev/null || true; } | grep -v " 0$" && { echo "ERROR: haswell/icelake still enabled!"; exit 1; } || echo "simdutf: haswell/icelake disabled OK"
           grep -rn "_popcnt64\|_popcnt32\|__popcnt64\|__popcnt\b\|_mm_popcnt_u64\|_mm_popcnt_u32" "$WD" 2>/dev/null && { echo "ERROR: POPCNT intrinsics still present in simdutf!"; exit 1; } || echo "simdutf: POPCNT intrinsics removed OK"
 
       - name: Patch __builtin_popcount/std::popcount to software (no POPCNT)
